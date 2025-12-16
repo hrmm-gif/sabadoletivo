@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+    <meta charset="UTF-8">
+    <title>Galáxia na Mão 2.0</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: 'Courier New', Courier, monospace; }
+       
+        #hud {
+            position: absolute; top: 20px; left: 20px;
+            color: #00ffcc; text-shadow: 0 0 5px #00ffcc;
+            pointer-events: none; z-index: 10;
+        }
+        h2 { margin: 0; font-size: 20px; }
+        p { margin: 5px 0; font-size: 14px; opacity: 0.8; }
+
+        #webcam {
+            position: absolute; bottom: 20px; right: 20px;
+            width: 160px; height: auto; border-radius: 10px;
+            border: 2px solid #00ffcc; opacity: 0.8;
+            transform: scaleX(-1); /* Espelha o vídeo para ficar natural */
+        }
+       
+        #loading {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: white; font-size: 24px; text-align: center;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="loading">CARREGANDO SISTEMA NEURAL...</div>
+
+    <div id="hud">
+        <h2>CONTROLO GALÁCTICO</h2>
+        <p>🖐 Posição: Rotaciona a Galáxia</p>
+        <p>🤏 Pinça: Velocidade & Cor (Energia)</p>
+        <p id="debugInfo">Aguardando mão...</p>
+    </div>
+
+    <video id="webcam" autoplay playsinline></video>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js&quot;,
+                "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3&quot;
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+
+        // --- Variáveis de Controle ---
+        let handOpenFactor = 0; // 0 (fechado) a 1 (aberto)
+        let handX = 0.5;        // Posição X da mão (0 a 1)
+        let handY = 0.5;        // Posição Y da mão (0 a 1)
+       
+        // Suavização (para não tremer)
+        let smoothOpen = 0;
+        let smoothX = 0;
+        let smoothY = 0;
+
+        // Elementos DOM
+        const video = document.getElementById('webcam');
+        const debugInfo = document.getElementById('debugInfo');
+        const loadingDiv = document.getElementById('loading');
+
+        // --- 1. Three.js Setup ---
+        const scene = new THREE.Scene();
+        scene.fog = new THREE.FogExp2(0x050505, 0.02); // Fundo mais escuro
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.z = 30;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        document.body.appendChild(renderer.domElement);
+
+        // Grupo principal para rodar tudo junto
+        const galaxyGroup = new THREE.Group();
+        scene.add(galaxyGroup);
+
+        // O "Sol" Central
+        const sunGeo = new THREE.SphereGeometry(1.5, 32, 32);
+        const sunMat = new THREE.MeshBasicMaterial({ color: 0xffaa00 });
+        const sunMesh = new THREE.Mesh(sunGeo, sunMat);
+        galaxyGroup.add(sunMesh);
+
+        // Luz do Sol
+        const light = new THREE.PointLight(0xffaa00, 3, 100);
+        galaxyGroup.add(light);
+
+        // Partículas
+        const particleCount = 2500; // Mais partículas!
+        const geometry = new THREE.BufferGeometry();
+        const positions = new Float32Array(particleCount * 3);
+        const colors = new Float32Array(particleCount * 3);
+        const extras = []; // Dados de velocidade e órbita
+
+        const color1 = new THREE.Color(0x00ffff); // Azul (Lento)
+        const color2 = new THREE.Color(0xff0055); // Vermelho (Rápido)
+
+        for(let i=0; i<particleCount; i++) {
+            const r = 4 + Math.random() * 20; // Raio
+            const angle = Math.random() * Math.PI * 2;
+           
+            // Posição inicial
+            positions[i*3] = Math.cos(angle) * r;
+            positions[i*3+1] = (Math.random() - 0.5) * (r * 0.2); // Dispersão vertical
+            positions[i*3+2] = Math.sin(angle) * r;
+
+            // Cor inicial
+            colors[i*3] = color1.r;
+            colors[i*3+1] = color1.g;
+            colors[i*3+2] = color1.b;
+
+            extras.push({
+                angle: angle,
+                radius: r,
+                speed: 0.002 + Math.random() * 0.01,
+                yBase: positions[i*3+1]
+            });
+        }
+
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+        const material = new THREE.PointsMaterial({
+            size: 0.2,
+            vertexColors: true,
+            blending: THREE.AdditiveBlending,
+            transparent: true,
+            opacity: 0.8
+        });
+
+        const starSystem = new THREE.Points(geometry, material);
+        galaxyGroup.add(starSystem);
+
+        // --- 2. IA / MediaPipe Setup ---
+        let handLandmarker;
+        let lastVideoTime = -1;
+
+        async function startApp() {
+            try {
+                const vision = await FilesetResolver.forVisionTasks(
+                    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm&quot;
+                );
+                handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                    baseOptions: {
+                        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task&quot;,
+                        delegate: "GPU"
+                    },
+                    runningMode: "VIDEO",
+                    numHands: 1
+                });
+
+                // Ligar câmera
+                const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+                video.srcObject = stream;
+                video.addEventListener("loadeddata", () => {
+                    loadingDiv.style.display = "none";
+                    detectLoop();
+                });
+            } catch (err) {
+                loadingDiv.innerText = "ERRO: " + err.message;
+            }
+        }
+
+        function detectLoop() {
+            if (video.currentTime !== lastVideoTime) {
+                lastVideoTime = video.currentTime;
+                const results = handLandmarker.detectForVideo(video, performance.now());
+
+                if (results.landmarks && results.landmarks.length > 0) {
+                    const lm = results.landmarks[0]; // Dados da primeira mão
+
+                    // 1. Calcular Abertura (Pinça) - Pontos 4 e 8
+                    const d = Math.sqrt(
+                        Math.pow(lm[4].x - lm[8].x, 2) + Math.pow(lm[4].y - lm[8].y, 2)
+                    );
+                    // Normalizar: Fechado ~0.03, Aberto ~0.15
+                    let rawOpen = (d - 0.03) * 10;
+                    handOpenFactor = Math.max(0, Math.min(1, rawOpen));
+
+                    // 2. Calcular Posição da Mão (Usando o ponto 9 - base do dedo médio como centro)
+                    // Invertemos o X porque o vídeo está espelhado no CSS
+                    handX = 1 - lm[9].x;
+                    handY = lm[9].y;
+
+                    debugInfo.innerText = `Energia: ${(handOpenFactor*100).toFixed(0)}%`;
+                } else {
+                    // Se perder a mão, volta devagar ao centro
+                    handOpenFactor = 0.1;
+                    handX = 0.5;
+                    handY = 0.5;
+                    debugInfo.innerText = "Mão não detetada";
+                }
+            }
+            requestAnimationFrame(detectLoop);
+        }
+
+        // --- 3. Loop Visual (Render) ---
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // Suavização (Lerp) para movimentos fluidos
+            smoothOpen += (handOpenFactor - smoothOpen) * 0.1;
+            smoothX += (handX - smoothX) * 0.1;
+            smoothY += (handY - smoothY) * 0.1;
+
+            // --- A. Rotação da Galáxia baseada na Posição da Mão ---
+            // Mapeia X (0 a 1) para rotação (-1 a 1 radianos)
+            const targetRotY = (smoothX - 0.5) * 3; // Girar esquerda/direita
+            const targetRotX = (smoothY - 0.5) * 2; // Inclinar cima/baixo
+
+            galaxyGroup.rotation.y = targetRotY;
+            galaxyGroup.rotation.x = targetRotX;
+
+            // --- B. Comportamento das Partículas ---
+            const positions = starSystem.geometry.attributes.position.array;
+            const colors = starSystem.geometry.attributes.color.array;
+           
+            // Se mão aberta = mais rápido e maior
+            const speedMultiplier = 1 + (smoothOpen * 5);
+            const scaleMultiplier = 1 + (smoothOpen * 0.5);
+
+            // Cor Dinâmica (Interpolada)
+            const tempColor = new THREE.Color().lerpColors(color1, color2, smoothOpen);
+            sunMat.color.copy(tempColor); // O sol também muda de cor!
+            light.color.copy(tempColor);
+
+            for(let i=0; i<particleCount; i++) {
+                const data = extras[i];
+               
+                // Atualizar ângulo
+                data.angle += data.speed * speedMultiplier;
+
+                // Calcular nova posição
+                const r = data.radius * scaleMultiplier;
+                positions[i*3] = Math.cos(data.angle) * r;
+                positions[i*3+1] = data.yBase + Math.sin(data.angle * 3 + Date.now()*0.001) * smoothOpen; // Onda vertical quando agitado
+                positions[i*3+2] = Math.sin(data.angle) * r;
+
+                // Atualizar cores individualmente (efeito cintilante)
+                colors[i*3] = tempColor.r;
+                colors[i*3+1] = tempColor.g;
+                colors[i*3+2] = tempColor.b;
+            }
+
+            starSystem.geometry.attributes.position.needsUpdate = true;
+            starSystem.geometry.attributes.color.needsUpdate = true;
+
+            renderer.render(scene, camera);
+        }
+
+        // Iniciar tudo
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        startApp().then(() => animate());
+
+    </script>
+</body>
+</html>
